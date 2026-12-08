@@ -45,7 +45,7 @@ pip install .
 include(FetchContent)
 FetchContent_Declare(quaternionlib
     GIT_REPOSITORY https://github.com/wildthingz/quaternionlib
-    GIT_TAG main)
+    GIT_TAG master)
 FetchContent_MakeAvailable(quaternionlib)   # or: add_subdirectory(path/to/quaternionlib)
 
 target_link_libraries(my_app PRIVATE QuaternionLib::QuaternionLib)
