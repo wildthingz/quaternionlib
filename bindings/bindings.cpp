@@ -32,14 +32,13 @@ void register_quaternionlib(py::module_ &m) {
     py::class_<EulerAngles<BScalar>>(m, "EulerAngles")
         .def_property_readonly("angles", [](const EulerAngles<BScalar>& self) -> Eigen::Vector3d {
             return self.angles;
-        }, "The Euler angles [Alpha, Beta, Gamma] in radians");
+        }, "Euler angles in radians, in the order the axes are named (ZYX: [yaw, pitch, roll])");
 
     py::class_<StatefulConverter<BScalar>>(m, "Converter")
         .def(py::init<RotationOrder, size_t>(),
-             py::arg("order"), py::arg("history_size") = 5,
-             "Initialize the converter with a rotation order and history buffer size.")
+             py::arg("order"), py::arg("history_size") = 2,
+             "Create a converter for one rotation order. history_size >= 2 (the predictor uses the last two frames).")
 
-        // Updated update method with optional dt
         .def("update", [](StatefulConverter<BScalar>& self,
                           py::array_t<double, py::array::c_style | py::array::forcecast> input_array,
                           double dt) {
@@ -47,19 +46,13 @@ void register_quaternionlib(py::module_ &m) {
              py::buffer_info buf = input_array.request();
 
              if (buf.ndim != 1 || buf.size != 4) {
-                 throw std::runtime_error("Input quaternion must be a 1D array of 4 elements [x, y, z, w]");
+                 throw py::value_error("Input quaternion must be a 1D array of 4 elements [x, y, z, w]");
              }
 
-             double* ptr = static_cast<double*>(buf.ptr);
-             Eigen::Quaternion<BScalar> q;
-             q.coeffs()[0] = ptr[0];
-             q.coeffs()[1] = ptr[1];
-             q.coeffs()[2] = ptr[2];
-             q.coeffs()[3] = ptr[3];
-
-             if (q.norm() > 1e-6) q.normalize();
-             else q.setIdentity();
-
+             const double* ptr = static_cast<const double*>(buf.ptr);
+             // Eigen's constructor takes (w, x, y, z); the Python API is scalar-last [x, y, z, w].
+             // Invalid input (NaN, zero length, negative dt) raises ValueError.
+             Eigen::Quaternion<BScalar> q(ptr[3], ptr[0], ptr[1], ptr[2]);
              return self.update(q, dt);
         },
         py::arg("coeffs"), py::arg("dt") = 1.0,

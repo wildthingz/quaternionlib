@@ -1,41 +1,30 @@
 #ifndef QUATLIB_QUATERNION_H
 #define QUATLIB_QUATERNION_H
 
-#include <vector>
-#include <array>
-#include <concepts>
-#include <span>       // C++20: Zero-copy views
-#include <cmath>
-#include <numbers>    // C++20: Standard constants
-#include <type_traits> // Required for is_same_v
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <type_traits>
 #include <Eigen/Dense>
+#include "math_utils.h"
 
 namespace QuatLib {
 
-    // --- Concepts (Type Safety) ---
-    template<typename T>
-    concept Scalar = std::floating_point<T>;
-
-    // --- Constants ---
-    template<Scalar T>
-    constexpr T PI = std::numbers::pi_v<T>;
-
-    // Robust epsilon/tolerance handling
     template<Scalar T>
     struct Constants {
         static constexpr T GimbalLockTolerance = std::is_same_v<T, float> ? static_cast<T>(1e-4) : static_cast<T>(1e-6);
     };
 
-    // --- Enums ---
     enum class RotationOrder {
         XYX, YZY, ZXZ, XZX, YXY, ZYZ, // Proper Euler
         XYZ, YZX, ZXY, XZY, YXZ, ZYX  // Tait-Bryan
     };
 
-    // --- Data Structures ---
     template<Scalar T>
     struct EulerAngles {
-        Eigen::Matrix<T, 3, 1> angles; // [0]=Roll/Alpha, [1]=Pitch/Beta, [2]=Yaw/Gamma
+        // Intrinsic angles in radians, in the order the axes are named:
+        // for ZYX, [0] = Z (yaw), [1] = Y (pitch), [2] = X (roll).
+        Eigen::Matrix<T, 3, 1> angles;
     };
 
     template<Scalar T>
@@ -43,23 +32,20 @@ namespace QuatLib {
         Eigen::Matrix<T, 3, 3> matrix;
     };
 
-    // --- The Main Class ---
     template<Scalar T>
     class Quaternion {
     public:
-        using Vec3 = Eigen::Matrix<T, 3, 1>;
         using Quat = Eigen::Quaternion<T>;
 
+        /// @throws std::invalid_argument if q has a NaN/inf coefficient or zero norm.
         Quaternion(const Quat& q, RotationOrder order)
-            : m_quat(q.normalized()), m_order(order) {}
+            : m_quat(normalized_or_throw(q)), m_order(order) {}
 
         /**
-         * @brief Continuity-Aware Conversion
-         * Uses history to extrapolate and select the best solution at singularities.
-         * * @param history A view of previous Euler Angles.
-         * @param dts (Optional) A view of previous time steps (seconds).
-         * @param current_dt (Optional) The current frame's time step (seconds).
-         * @return Continuity-corrected Euler Angles
+         * @brief Continuity-aware conversion to Euler angles.
+         * @param history    Previous outputs, oldest first. Empty = plain stateless conversion.
+         * @param dts        (Optional) Time step that produced each history frame.
+         * @param current_dt (Optional) Time step of this frame.
          */
         EulerAngles<T> to_eul(std::span<const EulerAngles<T>> history,
                               std::span<const T> dts = {},
@@ -68,6 +54,14 @@ namespace QuatLib {
         RotationMatrix<T> to_rotation_matrix() const;
 
     private:
+        static Quat normalized_or_throw(const Quat& q) {
+            if (!q.coeffs().allFinite())
+                throw std::invalid_argument("quaternion contains NaN or infinity");
+            if (q.norm() < std::numeric_limits<T>::epsilon())
+                throw std::invalid_argument("quaternion has zero length");
+            return q.normalized();
+        }
+
         Quat m_quat;
         RotationOrder m_order;
     };

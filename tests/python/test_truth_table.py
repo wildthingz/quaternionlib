@@ -1,83 +1,46 @@
-import sys
-import os
+"""Every output must describe the same orientation as the input (checked against SciPy)."""
 import numpy as np
-from scipy.spatial.transform import Rotation
 import pytest
+from scipy.spatial.transform import Rotation
 
-# Ensure we can import the library
-build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../cmake-build-release'))
-sys.path.append(build_dir)
 import quaternionlib as ql
 
-# Map string to your Enum
-# CRITICAL FIX: Use UPPERCASE keys for SciPy to ensure Intrinsic Rotations
-# This matches the C++ implementation.
-ORDER_MAP = {
-    'XYX': ql.RotationOrder.XYX, 'YZY': ql.RotationOrder.YZY, 'ZXZ': ql.RotationOrder.ZXZ,
-    'XZX': ql.RotationOrder.XZX, 'YXY': ql.RotationOrder.YXY, 'ZYZ': ql.RotationOrder.ZYZ,
-    'XYZ': ql.RotationOrder.XYZ, 'YZX': ql.RotationOrder.YZX, 'ZXY': ql.RotationOrder.ZXY,
-    'XZY': ql.RotationOrder.XZY, 'YXZ': ql.RotationOrder.YXZ, 'ZYX': ql.RotationOrder.ZYX
-}
+ORDERS = ["XYX", "YZY", "ZXZ", "XZX", "YXY", "ZYZ", "XYZ", "YZX", "ZXY", "XZY", "YXZ", "ZYX"]
+TAIT_BRYAN = ORDERS[6:]
+PROPER = ORDERS[:6]
 
-def check_orientation_match(order_str, angles_deg):
-    """
-    1. Generate Quat from Angles (Ground Truth via SciPy Intrinsic)
-    2. Convert Quat -> Angles (Candidate via QuaternionLib)
-    3. Convert Angles -> Quat (Verification via SciPy Intrinsic)
-    4. Compare Quat1 vs Quat3
-    """
-    # 1. Ground Truth (Intrinsic)
-    r_gt = Rotation.from_euler(order_str, angles_deg, degrees=True)
-    q_input = r_gt.as_quat() # [x, y, z, w]
 
-    # 2. Candidate Conversion
-    converter = ql.Converter(ORDER_MAP[order_str])
-    res = converter.update(q_input)
-    # Convert radians back to degrees for inspection
-    out_deg = np.degrees(res.angles)
+def orientation_error(order, q, angles):
+    """1 - |<q, q'>|: 0 when the angles reproduce q (uppercase = intrinsic in SciPy)."""
+    q_out = Rotation.from_euler(order, angles).as_quat()
+    return 1.0 - abs(np.dot(q, q_out))
 
-    # 3. Reconstruct Rotation from output angles (Intrinsic)
-    r_recon = Rotation.from_euler(order_str, res.angles, degrees=False)
-    q_recon = r_recon.as_quat()
 
-    # 4. Quaternion Dot Product (Orientation Distance)
-    # q and -q are the same rotation, so abs(dot) should be ~1.0
-    dot = np.abs(np.dot(q_input, q_recon))
+def convert(order, angles_deg, warmup=()):
+    conv = ql.Converter(getattr(ql.RotationOrder, order))
+    for a in warmup:
+        conv.update(Rotation.from_euler(order, a, degrees=True).as_quat())
+    q = Rotation.from_euler(order, angles_deg, degrees=True).as_quat()
+    return q, conv.update(q).angles
 
-    return dot, out_deg
 
-def test_all_orders_random():
-    print(f"{'Order':<5} | {'Status':<6} | {'Error (1-Dot)':<15}")
-    print("-" * 35)
+@pytest.mark.parametrize("order", ORDERS)
+def test_random_orientations(order):
+    rng = np.random.default_rng(0)
+    for angles in rng.uniform(-179, 179, size=(200, 3)):
+        q, out = convert(order, angles)
+        assert orientation_error(order, q, out) < 1e-10, angles
 
-    failures = []
 
-    for order_str in ORDER_MAP.keys():
-        # Test 10 random orientations per order
-        for _ in range(10):
-            # Avoid perfect singularities to isolate non-singular math accuracy
-            angles = np.random.uniform(-80, 80, size=3)
+# Gimbal lock values of the middle angle, with and without history (the stateful path).
+SINGULAR = [(o, b) for o in TAIT_BRYAN for b in (90, -90)] + [(o, b) for o in PROPER for b in (0, 180)]
 
-            dot, out_angles = check_orientation_match(order_str, angles)
-            error = 1.0 - dot
 
-            if error > 1e-5:
-                failures.append((order_str, angles, out_angles, error))
-                print(f"{order_str:<5} | FAIL   | {error:.2e}")
-                break
-        else:
-            print(f"{order_str:<5} | PASS   | {1.0-dot:.2e}")
-
-    if failures:
-        print("\n=== FAILURES DETECTED ===")
-        for f in failures:
-            print(f"Order: {f[0]}")
-            print(f"  Input (Deg): {f[1]}")
-            print(f"  Output(Deg): {f[2]}")
-            print(f"  Error: {f[3]}")
-        sys.exit(1)
-    else:
-        print("\nSUCCESS: All orders match SciPy Intrinsic conventions.")
-
-if __name__ == "__main__":
-    test_all_orders_random()
+@pytest.mark.parametrize("order,beta", SINGULAR)
+@pytest.mark.parametrize("alpha,gamma", [(30, 40), (-70, 15), (0, 0), (120, -100)])
+@pytest.mark.parametrize("with_history", [False, True])
+def test_singularities(order, beta, alpha, gamma, with_history):
+    near = beta - 2 if beta > 0 else beta + 2
+    warmup = [(alpha, near, gamma), (alpha, (near + beta) / 2, gamma)] if with_history else []
+    q, out = convert(order, (alpha, beta, gamma), warmup)
+    assert orientation_error(order, q, out) < 1e-10
