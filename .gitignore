@@ -5,4 +5,4 @@ results
 cmake-build-debug
 cmake-build-release
 .venv
-scripts/media/
+scripts/media/__pycache__/

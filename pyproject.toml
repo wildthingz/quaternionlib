@@ -1,0 +1,20 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "quaternionlib"
+version = "1.1.0"
+description = "Continuity-aware quaternion to Euler angle conversion (no gimbal-lock jumps)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy"]
+
+[tool.scikit-build]
+cmake.version = ">=3.21"
+cmake.define = { QUATLIB_BUILD_TESTS = "OFF" }
+wheel.packages = []
