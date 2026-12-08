@@ -1,88 +1,65 @@
-#ifndef MATH_UTILS_H
-#define MATH_UTILS_H
+#ifndef QUATLIB_MATH_UTILS_H
+#define QUATLIB_MATH_UTILS_H
 
 #include <cmath>
 #include <concepts>
 #include <numbers>
 #include <span>
-#include <vector>
 
-namespace QuatLib::Utils {
+namespace QuatLib {
 
-    // Concepts
     template<typename T>
-    concept Float = std::floating_point<T>;
+    concept Scalar = std::floating_point<T>;
 
-    // Constants
-    template<Float T>
+    template<Scalar T>
     constexpr T PI = std::numbers::pi_v<T>;
 
-    template<Float T>
-    constexpr T TWO_PI = 2.0 * PI<T>;
+    template<Scalar T>
+    constexpr T TWO_PI = T(2) * PI<T>;
+
+namespace Utils {
 
     /**
-     * @brief Unwraps 'val' such that it is continuous relative to 'ref'.
-     * Resolves the +/- 360 degree (2pi) ambiguity / winding problem.
-     * * Example: If ref is 179 and val is -179, the diff is -358.
-     * We shift val by +360 to result in 181, preserving the +2 delta.
-     * * @param val The new angle (in radians)
-     * @param ref The reference angle (previous frame)
-     * @return The unwrapped angle
+     * @brief Shifts 'val' by a whole number of turns so it lies within pi of 'ref'.
+     * Example: ref = 179 deg, val = -179 deg  ->  181 deg (a +2 deg step, not -358).
      */
-    template<Float T>
+    template<Scalar T>
     T unwrap(T val, T ref) {
-        T diff = val - ref;
-        // round(diff / 2pi) gives the closest number of full rotations
-        T wraps = std::round(diff / TWO_PI<T>);
-        return val - (wraps * TWO_PI<T>);
+        T wraps = std::round((val - ref) / TWO_PI<T>);
+        return val - wraps * TWO_PI<T>;
     }
 
     /**
-     * @brief Extrapolates a single axis from a history of EulerAngles structs.
-     * Handles the angular wrapping to ensure velocity is calculated correctly.
-     * Supports variable time steps if 'dts' and 'current_dt' are provided.
+     * @brief Predicts one axis of the next frame by linear extrapolation of the last two frames.
      *
-     * @param history The history buffer of EulerAngles
-     * @param dts (Optional) History of time deltas corresponding to the history frames.
-     * @param current_dt (Optional) The delta time for the frame we are predicting.
-     * @param axis_index The index (0, 1, or 2) of the axis to extrapolate
-     * @return The predicted angle for the current frame
+     * With matching time steps (dts.back() is the step that produced history.back(), and
+     * current_dt > 0) the velocity is scaled by current_dt / dts.back(); otherwise a uniform
+     * frame rate is assumed.
+     *
+     * @param history    Previous Euler angles, oldest first.
+     * @param dts        Time step that produced each history frame (may be empty).
+     * @param current_dt Time step of the frame being predicted.
+     * @param axis_index Which angle (0, 1 or 2) to predict.
      */
-    template<Float T, typename EulerType>
+    template<Scalar T, typename EulerType>
     T extrapolate_axis(std::span<const EulerType> history,
                        std::span<const T> dts,
                        T current_dt,
                        int axis_index) {
-
         if (history.empty()) return T(0);
-        if (history.size() == 1) return history.back().angles[axis_index];
-
-        // 1. Get previous two points
         T y_last = history.back().angles[axis_index];
+        if (history.size() == 1) return y_last;
+
         T y_prev = history[history.size() - 2].angles[axis_index];
+        T delta = unwrap(y_last, y_prev) - y_prev;
 
-        // 2. Unwrap to ensure continuous velocity calculation
-        T unwrapped_last = unwrap(y_last, y_prev);
-        T delta_angle = unwrapped_last - y_prev;
-
-        // 3. Calculate Velocity
-        T velocity;
-        if (!dts.empty() && dts.size() >= history.size() && current_dt > 0) {
-            // Variable Time Step: v = d_theta / dt_last
-            // dts buffer structure matches history. dts.back() is the time step that led to history.back()
-            T dt_last = dts.back();
-            if (dt_last > 1e-6) {
-                 velocity = delta_angle / dt_last;
-                 // Prediction: y_new = y_last + v * dt_current
-                 return y_last + (velocity * current_dt);
-            }
+        if (dts.size() >= history.size() && current_dt > 0 && dts.back() > T(1e-6)) {
+            return y_last + delta / dts.back() * current_dt;
         }
-
-        // Fallback: Uniform Time Step Assumption
-        // v_per_frame = delta_angle
-        velocity = delta_angle;
-        return y_last + velocity;
+        return y_last + delta;
     }
-}
 
-#endif
+} // namespace Utils
+} // namespace QuatLib
+
+#endif // QUATLIB_MATH_UTILS_H

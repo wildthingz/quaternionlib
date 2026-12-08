@@ -6,16 +6,15 @@
 #include <vector>
 #include <numbers>
 #include "QuaternionLib/quaternion.h"
-#include "QuaternionLib/math_utils.h" // Include the new math utils
+#include "QuaternionLib/math_utils.h"
 
 using namespace QuatLib;
 
 // --- Constants ---
 // Use library constants instead of redefining them to avoid ambiguity
-constexpr double PI_VAL = QuatLib::Utils::PI<double>;
+constexpr double PI_VAL = QuatLib::PI<double>;
 constexpr double EPS_VAL = 1e-4; // Keep this one distinct for testing tolerances
 
-// FIX: Added 'inline' to prevent multiple definition linker errors
 inline double deg2rad(double deg) { return deg * PI_VAL / 180.0; }
 inline double rad2deg(double rad) { return rad * 180.0 / PI_VAL; }
 
@@ -87,6 +86,25 @@ TEST_P(MathTest, RoundTrip_Analytic) {
     // 4. Compare (Dot product of unit quats should be +/- 1)
     double dot = std::abs(q_orig.dot(q_recon));
     EXPECT_NEAR(dot, 1.0, EPS_VAL) << "Failed for order " << (int)order;
+}
+
+// Gimbal lock for every order, at both singular values, with and without history.
+TEST_P(MathTest, Singularities_RoundTrip) {
+    RotationOrder order = GetParam();
+    bool proper = static_cast<int>(order) < 6;
+    double poles[2] = {proper ? 0.0 : 90.0, proper ? 180.0 : -90.0};
+    for (double pole : poles) {
+        double near = pole > 0 ? pole - 1.0 : pole + 1.0;
+        Eigen::Quaterniond q = make_q(order, deg2rad(30), deg2rad(pole), deg2rad(40));
+        std::vector<EulerAngles<double>> history;
+        for (int with_history = 0; with_history < 2; ++with_history) {
+            auto result = Quaternion<double>(q, order).to_eul(history);
+            Eigen::Quaterniond q_recon = make_q(order, result.angles[0], result.angles[1], result.angles[2]);
+            EXPECT_NEAR(std::abs(q.dot(q_recon)), 1.0, 1e-12)
+                << "order " << static_cast<int>(order) << " beta " << pole << " history " << with_history;
+            history.push_back(Quaternion<double>(make_q(order, deg2rad(30), deg2rad(near), deg2rad(40)), order).to_eul({}));
+        }
+    }
 }
 
 // Instantiate for ALL 12 orders

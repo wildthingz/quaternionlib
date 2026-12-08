@@ -1,72 +1,59 @@
-import sys
-import os
 import numpy as np
+import pytest
 from scipy.spatial.transform import Rotation
 
-# Add the build directory to sys.path so we can import the .so module
-# Adjust this path if your build folder is named differently
-build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../cmake-build-release'))
-sys.path.append(build_dir)
+import quaternionlib as ql
 
-try:
-    import quaternionlib as ql
-    print(f"Successfully imported quaternionlib from {ql.__file__}")
-except ImportError as e:
-    print(f"Failed to import quaternionlib: {e}")
-    print(f"Search path: {sys.path}")
-    sys.exit(1)
 
-def test_basic_conversion():
-    print("\n--- Testing Basic Conversion ---")
-    # ZYX Order
-    converter = ql.Converter(ql.RotationOrder.ZYX)
+def test_identity():
+    angles = ql.Converter(ql.RotationOrder.ZYX).update(np.array([0.0, 0.0, 0.0, 1.0])).angles
+    assert np.allclose(angles, 0.0)
 
-    # Identity Quaternion (w, x, y, z) -> (1, 0, 0, 0)
-    # Pybind11 Eigen mapping usually expects [x, y, z, w] for Quaterniond?
-    # Let's verify. Eigen::Quaterniond constructor from vector is usually coeff order.
-    # Eigen stores coeffs as (x, y, z, w).
-    q_identity = np.array([0.0, 0.0, 0.0, 1.0])
 
-    result = converter.update(q_identity)
-    print(f"Identity -> Euler: {result.angles}")
+def test_scalar_last_order():
+    # 90 deg about Z, as [x, y, z, w]
+    q = Rotation.from_euler("Z", 90, degrees=True).as_quat()
+    yaw, pitch, roll = np.degrees(ql.Converter(ql.RotationOrder.ZYX).update(q).angles)
+    assert yaw == pytest.approx(90)
+    assert pitch == pytest.approx(0, abs=1e-9)
+    assert roll == pytest.approx(0, abs=1e-9)
 
-    # Expected: [0, 0, 0]
-    if np.allclose(result.angles, [0, 0, 0]):
-        print("PASS: Identity conversion correct")
-    else:
-        print("FAIL: Identity conversion incorrect")
 
-def test_singularity_continuity():
-    print("\n--- Testing Singularity Continuity (ZYX North Pole) ---")
-    converter = ql.Converter(ql.RotationOrder.ZYX)
+def test_unnormalized_input_is_normalized():
+    q = 3.0 * Rotation.from_euler("ZYX", [10, 20, 30], degrees=True).as_quat()
+    angles = np.degrees(ql.Converter(ql.RotationOrder.ZYX).update(q).angles)
+    assert np.allclose(angles, [10, 20, 30])
 
-    # Simulate a sequence approaching North Pole (Pitch -> 90)
-    # Roll = 45, Yaw = 10 (fixed), Pitch ramps 80 -> 90
 
-    rolls = [45.0] * 10
-    yaws = [10.0] * 10
-    pitches = np.linspace(80, 90, 10)
+@pytest.mark.parametrize("coeffs", [
+    [np.nan, 0, 0, 1],
+    [np.inf, 0, 0, 1],
+    [0, 0, 0, 0],
+    [0, 0, 1],          # wrong length
+    [[0, 0, 0, 1]],     # wrong shape
+])
+def test_bad_quaternion_raises(coeffs):
+    with pytest.raises(ValueError):
+        ql.Converter(ql.RotationOrder.ZYX).update(np.array(coeffs, dtype=float))
 
-    print(f"{'Pitch':>10} | {'Calc Roll':>10} | {'Calc Yaw':>10}")
-    print("-" * 36)
 
-    for r, p, y in zip(rolls, pitches, yaws):
-        # Create quat using scipy (seq='zyx' means intrinsic Z, then Y, then X)
-        # Note: scipy uses scalar-last (x, y, z, w) by default which matches Eigen
-        rot = Rotation.from_euler('zyx', [y, p, r], degrees=True)
-        q = rot.as_quat() # returns [x, y, z, w]
+@pytest.mark.parametrize("dt", [-0.1, np.nan, np.inf])
+def test_bad_dt_raises(dt):
+    with pytest.raises(ValueError):
+        ql.Converter(ql.RotationOrder.ZYX).update(np.array([0, 0, 0, 1.0]), dt)
 
-        # Update converter
-        euler = converter.update(q)
 
-        # Extract results (radians -> degrees)
-        # ZYX output: [0]=Yaw(Z), [1]=Pitch(Y), [2]=Roll(X)
-        res_yaw = np.degrees(euler.angles[0])
-        res_pitch = np.degrees(euler.angles[1])
-        res_roll = np.degrees(euler.angles[2])
+@pytest.mark.parametrize("size", [0, 1])
+def test_history_size_below_two_raises(size):
+    with pytest.raises(ValueError):
+        ql.Converter(ql.RotationOrder.ZYX, size)
 
-        print(f"{p:>10.2f} | {res_roll:>10.2f} | {res_yaw:>10.2f}")
 
-if __name__ == "__main__":
-    test_basic_conversion()
-    test_singularity_continuity()
+def test_reset_forgets_unwrapping():
+    conv = ql.Converter(ql.RotationOrder.ZYX)
+    for yaw in range(0, 400, 10):  # unwraps past 360
+        out = conv.update(Rotation.from_euler("ZYX", [yaw, 0, 0], degrees=True).as_quat())
+    assert np.degrees(out.angles[0]) == pytest.approx(390)
+    conv.reset()
+    out = conv.update(Rotation.from_euler("ZYX", [390, 0, 0], degrees=True).as_quat())
+    assert np.degrees(out.angles[0]) == pytest.approx(30)

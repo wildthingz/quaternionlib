@@ -1,12 +1,10 @@
-//
-// Created by hatef on 2026-02-03.
-//
+#ifndef QUATLIB_STATEFUL_CONVERTER_H
+#define QUATLIB_STATEFUL_CONVERTER_H
 
-#ifndef QUATERNIONLIB_STATEFUL_CONVERTER_H
-#define QUATERNIONLIB_STATEFUL_CONVERTER_H
-
-#include <vector>
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
 #include "quaternion.h"
 
 namespace QuatLib {
@@ -18,31 +16,30 @@ namespace QuatLib {
         using Angles = EulerAngles<T>;
 
         /**
-         * @brief Configures the converter.
-         * @param order The desired Euler rotation order.
-         * @param history_size Number of previous frames to keep for extrapolation (default 5).
+         * @param order        Euler rotation order of the output.
+         * @param history_size Frames kept for extrapolation. The predictor is linear and
+         *                     uses the last two, so 2 (the minimum) is enough.
+         * @throws std::invalid_argument if history_size < 2.
          */
-        explicit StatefulConverter(RotationOrder order, size_t history_size = 5)
+        explicit StatefulConverter(RotationOrder order, size_t history_size = 2)
             : m_order(order), m_max_history(history_size) {
+            if (history_size < 2)
+                throw std::invalid_argument("history_size must be at least 2");
             m_history_buffer.reserve(m_max_history);
             m_dt_buffer.reserve(m_max_history);
         }
 
         /**
-         * @brief Converts a quaternion to Euler angles.
-         * @param q The input orientation.
-         * @param dt The time (seconds) elapsed since the last update. Defaults to 1.0 (Unit/Frame).
-         * If providing real time, ensure units are consistent.
-         * @return Continuous Euler Angles.
+         * @brief Converts one frame. Call once per frame, in time order.
+         * @param q  Orientation; normalized internally.
+         * @param dt Time since the previous update (any unit, used consistently). Default 1 = "one frame".
+         * @throws std::invalid_argument for a NaN/inf/zero quaternion or a negative/non-finite dt.
          */
-        Angles update(const Quat& q, T dt = T(1.0)) {
-            Quaternion<T> stateless_quat(q, m_order);
-
-            // Pass both Angle history and Time history to the solver
-            Angles result = stateless_quat.to_eul(m_history_buffer, m_dt_buffer, dt);
-
+        Angles update(const Quat& q, T dt = T(1)) {
+            if (!std::isfinite(dt) || dt < 0)
+                throw std::invalid_argument("dt must be finite and >= 0");
+            Angles result = Quaternion<T>(q, m_order).to_eul(m_history_buffer, m_dt_buffer, dt);
             update_history(result, dt);
-
             return result;
         }
 
@@ -62,17 +59,15 @@ namespace QuatLib {
         RotationOrder m_order;
         size_t m_max_history;
 
-        // Parallel buffers: m_history_buffer[i] corresponds to m_dt_buffer[i]
+        // Parallel buffers, oldest first: m_dt_buffer[i] is the step that produced m_history_buffer[i].
         std::vector<Angles> m_history_buffer;
         std::vector<T> m_dt_buffer;
 
         void update_history(const Angles& new_angles, T new_dt) {
             if (m_history_buffer.size() >= m_max_history) {
-                // Sliding Window via Rotation (maintains contiguity for std::span)
-                // We rotate both buffers to keep them synchronized
+                // Slide the window in place so the buffers stay contiguous for std::span.
                 std::rotate(m_history_buffer.begin(), m_history_buffer.begin() + 1, m_history_buffer.end());
                 std::rotate(m_dt_buffer.begin(), m_dt_buffer.begin() + 1, m_dt_buffer.end());
-
                 m_history_buffer.back() = new_angles;
                 m_dt_buffer.back() = new_dt;
             } else {
@@ -84,4 +79,4 @@ namespace QuatLib {
 
 }
 
-#endif //QUATERNIONLIB_STATEFUL_CONVERTER_H
+#endif // QUATLIB_STATEFUL_CONVERTER_H

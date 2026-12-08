@@ -2,12 +2,8 @@
 #define QUATLIB_QUATERNION_IMPL_H
 
 #include <cmath>
-#include <vector>
-#include <numeric>
-#include <stdexcept>
 #include <algorithm>
-#include "../math_utils.h"
-#include "QuaternionLib/quaternion.h"
+#include "../quaternion.h"
 
 namespace QuatLib {
 
@@ -44,133 +40,75 @@ namespace QuatLib {
     template<Scalar T>
     EulerAngles<T> Quaternion<T>::to_eul(std::span<const EulerAngles<T>> history, std::span<const T> dts, T current_dt) const {
         const auto& m = details::META[static_cast<int>(m_order)];
-        auto R = m_quat.toRotationMatrix();
+        const auto R = m_quat.toRotationMatrix();
+        const int i = m.i, j = m.j, k = m.k;
+        const T parity = m.is_even ? T(1) : T(-1);
         EulerAngles<T> result;
 
-        int i = m.i, j = m.j, k = m.k;
-        T parity = m.is_even ? 1.0 : -1.0;
+        // Regular case: (a, b, c) and its twin (a + pi, b_alt, c + pi) are the same rotation.
+        // Keep whichever is closer to the previous frame, unwrapped against it.
+        auto pick_closest_twin = [&](T b_alt) {
+            if (history.empty()) return;
+            const auto& prev = history.back().angles;
+            EulerAngles<T> alt;
+            alt.angles << result.angles[0] + PI<T>, b_alt, result.angles[2] + PI<T>;
+            for (int idx = 0; idx < 3; ++idx) {
+                result.angles[idx] = Utils::unwrap(result.angles[idx], prev[idx]);
+                alt.angles[idx] = Utils::unwrap(alt.angles[idx], prev[idx]);
+            }
+            if ((alt.angles - prev).squaredNorm() < (result.angles - prev).squaredNorm()) result = alt;
+        };
 
-        // -------------------------------------------------------------------------
-        // TAIT-BRYAN ANGLES (e.g., XYZ, ZYX)
-        // -------------------------------------------------------------------------
+        // Gimbal lock: only c + s * a is observable (gamma = c + s * alpha). Pick the point on
+        // that line closest to the extrapolated (alpha, gamma); with no history, alpha = 0.
+        auto solve_locked = [&](T c, T s) {
+            if (history.empty()) {
+                result.angles[0] = T(0);
+                result.angles[2] = c;
+                return;
+            }
+            T a_pred = Utils::extrapolate_axis<T>(history, dts, current_dt, 0);
+            T g_pred = Utils::extrapolate_axis<T>(history, dts, current_dt, 2);
+            c = Utils::unwrap(c, g_pred - s * a_pred); // c is only known modulo 2pi
+            // argmin over alpha of (alpha - a_pred)^2 + (c + s*alpha - g_pred)^2, with s^2 = 1
+            T alpha = (a_pred + s * (g_pred - c)) / T(2);
+            result.angles[0] = alpha;
+            result.angles[2] = c + s * alpha;
+            result.angles[1] = Utils::unwrap(result.angles[1], history.back().angles[1]);
+        };
+
         if (!m.is_proper) {
+            // Tait-Bryan (e.g. ZYX): singular at beta = +/-90 deg.
             T s_beta = parity * R(i, k);
-            // beta is "Pitch". If sin(beta) ~ 1, we are at North Pole.
             T c_beta = std::sqrt(R(i, i) * R(i, i) + R(i, j) * R(i, j));
 
             if (c_beta > Constants<T>::GimbalLockTolerance) {
-                // --- CASE 1: STANDARD (No Singularity) ---
                 result.angles[0] = std::atan2(parity * -R(j, k), R(k, k));
-                result.angles[1] = std::asin(std::clamp<T>(s_beta, -1.0, 1.0));
+                result.angles[1] = std::asin(std::clamp<T>(s_beta, -1, 1));
                 result.angles[2] = std::atan2(parity * -R(i, j), R(i, i));
-
-                // --- CONTINUITY CHECK (Aliasing) ---
-                // Euler angles have dual coverage. (a, b, c) == (a+pi, pi-b, c+pi).
-                // We compare the standard result against the previous frame to see if
-                // the alternative solution is closer (minimizing angular velocity).
-                if (!history.empty()) {
-                    const auto& prev = history.back();
-                    EulerAngles<T> alt;
-                    alt.angles[0] = result.angles[0] + PI<T>;
-                    alt.angles[1] = PI<T> - result.angles[1];
-                    alt.angles[2] = result.angles[2] + PI<T>;
-
-                    // Unwrap both standard and alternative candidates
-                    for (int idx = 0; idx < 3; ++idx) {
-                        result.angles[idx] = Utils::unwrap(result.angles[idx], prev.angles[idx]);
-                        alt.angles[idx] = Utils::unwrap(alt.angles[idx], prev.angles[idx]);
-                    }
-
-                    // Choose minimum Euclidean distance in parameter space
-                    if ((alt.angles - prev.angles).squaredNorm() < (result.angles - prev.angles).squaredNorm()) {
-                        result = alt;
-                    }
-                }
+                pick_closest_twin(PI<T> - result.angles[1]);
             } else {
-                // --- CASE 2: GIMBAL LOCK (Singularity) ---
-                // Beta is +/- 90 degrees.
-                // At this point, Alpha (Yaw) and Gamma (Roll) axes align.
-                // We lose one degree of freedom: only (Alpha +/- Gamma) is well-defined.
-
-                T pole_sign = (s_beta > 0) ? 1.0 : -1.0;
+                T pole_sign = (s_beta > 0) ? T(1) : T(-1);
                 result.angles[1] = pole_sign * (PI<T> / 2);
-
-                // 1. Extrapolate Alpha
-                // Since we cannot distinguish Alpha/Gamma geometrically, we rely on HISTORY.
-                // We predict where Alpha *should* be based on its previous velocity.
-                T a_pred = T(0);
-                if (!history.empty()) {
-                    a_pred = Utils::extrapolate_axis<T>(history, dts, current_dt, 0);
-                    // Ensure the prediction is wrapped relative to the last valid frame
-                    a_pred = Utils::unwrap(a_pred, history.back().angles[0]);
-                }
-                result.angles[0] = a_pred;
-
-                // 2. Solve for Gamma (Algebraically)
-                // From the Rotation Matrix definition at singularity:
-                // atan2(...) reduces to a relationship between Alpha and Gamma.
-                T phi = std::atan2(parity * R(j, i), R(j, j));
-                T phi_coeff = (m.is_even && pole_sign < 0) ? -1.0 : 1.0;
-                T alpha_coeff = -(parity * pole_sign);
-
-                // Gamma = f(Alpha, Matrix)
-                result.angles[2] = (phi_coeff * phi) + (alpha_coeff * result.angles[0]);
-
-                if (!history.empty()) {
-                    result.angles[2] = Utils::unwrap(result.angles[2], history.back().angles[2]);
-                }
+                solve_locked(std::atan2(parity * R(j, i), R(j, j)), -(parity * pole_sign));
             }
-        }
-        // -------------------------------------------------------------------------
-        // PROPER EULER ANGLES (e.g., ZXZ, XYX)
-        // -------------------------------------------------------------------------
-        else {
+        } else {
+            // Proper Euler (e.g. ZXZ): singular at beta = 0 or 180 deg.
             T c_beta = R(i, i);
             T s_beta = std::sqrt(R(j, i) * R(j, i) + R(k, i) * R(k, i));
 
             if (s_beta > Constants<T>::GimbalLockTolerance) {
-                // Normal Case
                 result.angles[0] = std::atan2(R(j, i), parity * -R(k, i));
-                result.angles[1] = std::acos(std::clamp<T>(c_beta, -1.0, 1.0));
+                result.angles[1] = std::acos(std::clamp<T>(c_beta, -1, 1));
                 result.angles[2] = std::atan2(R(i, j), parity * R(i, k));
-
-                if (!history.empty()) {
-                    const auto& prev = history.back();
-                    EulerAngles<T> alt;
-                    alt.angles[0] = result.angles[0] + PI<T>;
-                    alt.angles[1] = -result.angles[1];
-                    alt.angles[2] = result.angles[2] + PI<T>;
-
-                    for (int idx = 0; idx < 3; ++idx) {
-                        result.angles[idx] = Utils::unwrap(result.angles[idx], prev.angles[idx]);
-                        alt.angles[idx] = Utils::unwrap(alt.angles[idx], prev.angles[idx]);
-                    }
-
-                    if ((alt.angles - prev.angles).squaredNorm() < (result.angles - prev.angles).squaredNorm()) {
-                        result = alt;
-                    }
-                }
+                pick_closest_twin(-result.angles[1]);
             } else {
-                // Singularity (Beta = 0 or 180)
                 bool is_zero = (c_beta > 0);
-                result.angles[1] = is_zero ? 0.0 : PI<T>;
-
-                T a_pred = T(0);
-                if (!history.empty()) {
-                    a_pred = Utils::extrapolate_axis<T>(history, dts, current_dt, 0);
-                    a_pred = Utils::unwrap(a_pred, history.back().angles[0]);
-                }
-                result.angles[0] = a_pred;
-
-                T phi = is_zero ? std::atan2(parity * -R(j, k), R(j, j))
-                                : std::atan2(parity * -R(j, k), -R(j, j));
-
-                result.angles[2] = is_zero ? (phi - result.angles[0])
-                                           : (result.angles[0] - phi);
-
-                if (!history.empty()) {
-                    result.angles[2] = Utils::unwrap(result.angles[2], history.back().angles[2]);
-                }
+                result.angles[1] = is_zero ? T(0) : PI<T>;
+                // The locked matrix is a rotation by phi about axis i: phi = alpha + gamma at
+                // beta = 0, and phi = alpha - gamma at beta = 180.
+                T phi = std::atan2(parity * (is_zero ? -R(j, k) : R(j, k)), R(j, j));
+                solve_locked(is_zero ? phi : -phi, is_zero ? T(-1) : T(1)); // gamma = c + s * alpha
             }
         }
 
